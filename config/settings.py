@@ -47,6 +47,8 @@ INSTALLED_APPS = [
     'Client',
     'worker',
     'hiring',
+    'admin_panel',
+    'finance',
 
     'django_filters'
 ]

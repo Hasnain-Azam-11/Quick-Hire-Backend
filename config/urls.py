@@ -14,6 +14,8 @@ urlpatterns = [
     path('api-token-auth/', LoginView.as_view(), name='login'),
     path('worker/', include('worker.urls')),
     path('hiring/', include('hiring.urls')),
+    path('admin-panel/', include('admin_panel.urls')),
+    path('finance/', include('finance.urls')),
 ]
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
