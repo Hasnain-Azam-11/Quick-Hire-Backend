@@ -8,7 +8,7 @@ class ClientProfile(models.Model):
         on_delete=models.CASCADE,
         related_name='client_profile',
     )
-    phone_number = models.CharField(max_length=15, blank=True, null=True)
+    phone_number = models.CharField(max_length=15, blank=True, null=True, unique=True)
     profile_picture = models.ImageField(
         upload_to='client_profiles/',
         blank=True,
