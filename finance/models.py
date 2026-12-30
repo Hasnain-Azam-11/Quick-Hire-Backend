@@ -179,6 +179,11 @@ class Payout(models.Model):
                 condition=models.Q(amount__gt=0),
                 name='payout_amount_positive',
             ),
+            models.UniqueConstraint(
+                fields=['worker', 'period_month'],
+                condition=models.Q(payout_type='monthly_salary'),
+                name='unique_monthly_salary_per_worker_and_month',
+            ),
         ]
 
     def __str__(self):

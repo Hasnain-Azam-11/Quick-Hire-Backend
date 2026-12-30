@@ -1,120 +1,307 @@
-from django.db.models import Q
-from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import mixins, permissions, status, viewsets
-from rest_framework.decorators import action
+from django.core.exceptions import ObjectDoesNotExist
+from django.db.models import Exists, OuterRef, Q
+from django.shortcuts import get_object_or_404
+from rest_framework import generics, permissions, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
+from admin_panel.models import ServiceCategory
 from . import services
-from .filters import DealFilter
-from .models import Deal
-from .permissions import IsDealParty
+from .models import Offer, ServiceRequest
+from .permissions import (
+    IsAssignedWorker,
+    IsRequestClient,
+    IsRequestParty,
+    IsVerifiedFreelancer,
+)
 from .serializers import (
-    DealCreateSerializer,
-    DealSerializer,
+    FallbackDecisionSerializer,
+    OfferAnonymousSerializer,
     OfferCreateSerializer,
-    OfferSerializer,
+    OpenServiceRequestSerializer,
+    ReviewCreateSerializer,
+    ReviewSerializer,
+    ServiceCategoryPublicSerializer,
+    ServiceRequestCreateSerializer,
+    ServiceRequestDetailSerializer,
 )
 
 
-class DealViewSet(
-    mixins.CreateModelMixin,
-    mixins.RetrieveModelMixin,
-    mixins.ListModelMixin,
-    viewsets.GenericViewSet,
-):
-    """
-    Thin ViewSet for the Deal lifecycle.
-    We intentionally omit UpdateModelMixin and DestroyModelMixin so clients cannot
-    arbitrarily PUT/PATCH/DELETE a Deal; all state changes go through services.py.
-    """
+class PublicCategoryListView(generics.ListAPIView):
+    queryset = ServiceCategory.objects.filter(is_active=True).order_by('name')
+    serializer_class = ServiceCategoryPublicSerializer
+    permission_classes = [permissions.AllowAny]
+    http_method_names = ['get', 'head', 'options']
 
-    serializer_class = DealSerializer
-    permission_classes = [permissions.IsAuthenticated, IsDealParty]
-    filter_backends = [DjangoFilterBackend]
-    filterset_class = DealFilter
 
-    def get_queryset(self):
-        # Preload related objects in one query (select_related / prefetch_related)
-        # to avoid the N+1 query problem when serializing deals and their offers.
-        base_qs = Deal.objects.select_related(
-            'client__user',
-            'worker__client_profile__user',
-            'job_post',
-            'worker_service',
-        ).prefetch_related('offers')
-
-        # On list (`GET /hiring/deals/`), only return deals where the caller is a party.
-        # On detail actions, `IsDealParty.has_object_permission` enforces 403 for outsiders.
-        if self.action == 'list':
-            user = self.request.user
-            return base_qs.filter(
-                Q(client__user=user) | Q(worker__client_profile__user=user)
-            )
-        return base_qs
+class ServiceRequestListCreateView(generics.ListCreateAPIView):
+    permission_classes = [permissions.IsAuthenticated]
+    http_method_names = ['get', 'post', 'head', 'options']
 
     def get_serializer_class(self):
-        if self.action == 'create':
-            return DealCreateSerializer
-        if self.action == 'offers':
-            return OfferCreateSerializer
-        return DealSerializer
+        if self.request.method == 'POST':
+            return ServiceRequestCreateSerializer
+        return ServiceRequestDetailSerializer
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = ServiceRequest.objects.select_related(
+            'client__user',
+            'category',
+            'assigned_worker__client_profile__user',
+        )
+
+        role = self.request.query_params.get('role')
+        if role == 'client':
+            qs = qs.filter(client__user=user)
+        elif role == 'worker':
+            qs = qs.filter(assigned_worker__client_profile__user=user)
+        else:
+            qs = qs.filter(
+                Q(client__user=user) | Q(assigned_worker__client_profile__user=user)
+            )
+
+        status_param = self.request.query_params.get('status')
+        if status_param:
+            qs = qs.filter(status=status_param)
+
+        return qs
 
     def create(self, request, *args, **kwargs):
-        """POST /hiring/deals/ -> Start a new Deal (Path A or Path B) + opening Offer."""
-        in_serializer = DealCreateSerializer(data=request.data)
+        try:
+            client_profile = request.user.client_profile
+        except ObjectDoesNotExist:
+            raise PermissionDenied("Only users with a client profile can submit service requests.")
+
+        in_serializer = ServiceRequestCreateSerializer(data=request.data)
         in_serializer.is_valid(raise_exception=True)
 
-        deal = services.create_deal(
-            user=request.user,
-            job_post=in_serializer.validated_data.get('job_post'),
-            worker_service=in_serializer.validated_data.get('worker_service'),
-            price=in_serializer.validated_data['price'],
-            price_unit=in_serializer.validated_data['price_unit'],
-            message=in_serializer.validated_data.get('message', ''),
+        service_request = services.create_service_request(
+            client_profile=client_profile,
+            **in_serializer.validated_data,
         )
-        out_serializer = DealSerializer(deal, context={'request': request})
+        out_serializer = ServiceRequestDetailSerializer(
+            service_request,
+            context={'request': request},
+        )
         return Response(out_serializer.data, status=status.HTTP_201_CREATED)
 
-    @action(detail=True, methods=['post'], url_path='offers')
-    def offers(self, request, pk=None):
-        """POST /hiring/deals/<id>/offers/ -> Send a counter-offer on a negotiating Deal."""
-        deal = self.get_object()
+
+class ServiceRequestDetailView(generics.RetrieveAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    serializer_class = ServiceRequestDetailSerializer
+    permission_classes = [permissions.IsAuthenticated, IsRequestParty]
+    http_method_names = ['get', 'head', 'options']
+
+
+class ServiceRequestFallbackView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    serializer_class = FallbackDecisionSerializer
+    permission_classes = [permissions.IsAuthenticated, IsRequestClient]
+    http_method_names = ['post', 'head', 'options']
+
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        in_serializer = self.get_serializer(data=request.data)
+        in_serializer.is_valid(raise_exception=True)
+
+        updated_request = services.handle_fallback_decision(
+            service_request=service_request,
+            allow_freelancer=in_serializer.validated_data['allow_freelancer'],
+            offered_price=in_serializer.validated_data.get('offered_price'),
+        )
+        out_serializer = ServiceRequestDetailSerializer(
+            updated_request,
+            context={'request': request},
+        )
+        return Response(out_serializer.data, status=status.HTTP_200_OK)
+
+
+class ServiceRequestCancelView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    permission_classes = [permissions.IsAuthenticated, IsRequestClient]
+    http_method_names = ['post', 'head', 'options']
+
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        updated_request = services.cancel_service_request(service_request=service_request)
+        out_serializer = ServiceRequestDetailSerializer(
+            updated_request,
+            context={'request': request},
+        )
+        return Response(out_serializer.data, status=status.HTTP_200_OK)
+
+
+class OpenServiceRequestListView(generics.ListAPIView):
+    serializer_class = OpenServiceRequestSerializer
+    permission_classes = [permissions.IsAuthenticated, IsVerifiedFreelancer]
+    http_method_names = ['get', 'head', 'options']
+
+    def get_queryset(self):
+        worker_bio = self.request.user.client_profile.worker_bio
+        if not worker_bio.category_id:
+            return ServiceRequest.objects.none()
+
+        pending_offer_exists = Offer.objects.filter(
+            service_request=OuterRef('pk'),
+            worker=worker_bio,
+            status='pending',
+        )
+        return (
+            ServiceRequest.objects.select_related('category')
+            .filter(
+                status='open_for_bids',
+                city=worker_bio.city,
+                category_id=worker_bio.category_id,
+            )
+            .exclude(client=worker_bio.client_profile)
+            .annotate(has_pending_offer=Exists(pending_offer_exists))
+        )
+
+
+class ServiceRequestOfferListCreateView(generics.GenericAPIView):
+    permission_classes = [permissions.IsAuthenticated]
+    http_method_names = ['get', 'post', 'head', 'options']
+
+    def get_serializer_class(self):
+        if self.request.method == 'POST':
+            return OfferCreateSerializer
+        return OfferAnonymousSerializer
+
+    def get_service_request(self):
+        return get_object_or_404(
+            ServiceRequest.objects.select_related('client__user', 'category'),
+            pk=self.kwargs['pk'],
+        )
+
+    def get(self, request, *args, **kwargs):
+        service_request = self.get_service_request()
+        if service_request.client.user_id != request.user.id:
+            raise PermissionDenied("Only the client who created this request can view its offers.")
+
+        offers = service_request.offers.select_related('worker')
+        serializer = OfferAnonymousSerializer(offers, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    def post(self, request, *args, **kwargs):
+        if not IsVerifiedFreelancer().has_permission(request, self):
+            raise PermissionDenied(IsVerifiedFreelancer.message)
+
+        service_request = self.get_service_request()
         in_serializer = OfferCreateSerializer(data=request.data)
         in_serializer.is_valid(raise_exception=True)
 
-        offer = services.send_offer(
-            deal=deal,
-            user=request.user,
-            price=in_serializer.validated_data['price'],
-            price_unit=in_serializer.validated_data['price_unit'],
+        worker_bio = request.user.client_profile.worker_bio
+        offer = services.submit_offer(
+            service_request=service_request,
+            worker_bio=worker_bio,
+            proposed_price=in_serializer.validated_data.get('proposed_price'),
             message=in_serializer.validated_data.get('message', ''),
         )
-        return Response(OfferSerializer(offer).data, status=status.HTTP_201_CREATED)
+        out_serializer = OfferAnonymousSerializer(offer)
+        return Response(out_serializer.data, status=status.HTTP_201_CREATED)
 
-    @action(detail=True, methods=['post'], url_path='accept')
-    def accept(self, request, pk=None):
-        """POST /hiring/deals/<id>/accept/ -> Accept the other party's pending Offer."""
-        deal = self.get_object()
-        updated_deal = services.accept_offer(deal=deal, user=request.user)
-        return Response(DealSerializer(updated_deal, context={'request': request}).data)
 
-    @action(detail=True, methods=['post'], url_path='decline')
-    def decline(self, request, pk=None):
-        """POST /hiring/deals/<id>/decline/ -> Decline a negotiating Deal."""
-        deal = self.get_object()
-        updated_deal = services.decline_deal(deal=deal, user=request.user)
-        return Response(DealSerializer(updated_deal, context={'request': request}).data)
+class OfferAcceptView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    permission_classes = [permissions.IsAuthenticated, IsRequestClient]
+    http_method_names = ['post', 'head', 'options']
 
-    @action(detail=True, methods=['post'], url_path='cancel')
-    def cancel(self, request, pk=None):
-        """POST /hiring/deals/<id>/cancel/ -> Cancel a Deal before completion."""
-        deal = self.get_object()
-        updated_deal = services.cancel_deal(deal=deal, user=request.user)
-        return Response(DealSerializer(updated_deal, context={'request': request}).data)
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        offer = get_object_or_404(
+            Offer.objects.select_related('worker__client_profile__user'),
+            pk=self.kwargs['offer_id'],
+            service_request=service_request,
+        )
+        updated_request = services.accept_offer(
+            service_request=service_request,
+            offer=offer,
+        )
+        out_serializer = ServiceRequestDetailSerializer(
+            updated_request,
+            context={'request': request},
+        )
+        return Response(out_serializer.data, status=status.HTTP_200_OK)
 
-    @action(detail=True, methods=['post'], url_path='complete')
-    def complete(self, request, pk=None):
-        """POST /hiring/deals/<id>/complete/ -> Client marks an agreed Deal as completed."""
-        deal = self.get_object()
-        updated_deal = services.complete_deal(deal=deal, user=request.user)
-        return Response(DealSerializer(updated_deal, context={'request': request}).data)
+
+class ServiceRequestStartView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    permission_classes = [permissions.IsAuthenticated, IsAssignedWorker]
+    http_method_names = ['post', 'head', 'options']
+
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        updated_request = services.start_service_request(service_request=service_request)
+        out_serializer = ServiceRequestDetailSerializer(
+            updated_request,
+            context={'request': request},
+        )
+        return Response(out_serializer.data, status=status.HTTP_200_OK)
+
+
+class ServiceRequestCompleteView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    permission_classes = [permissions.IsAuthenticated, IsAssignedWorker]
+    http_method_names = ['post', 'head', 'options']
+
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        updated_request, payment = services.complete_service_request(
+            service_request=service_request
+        )
+        out_serializer = ServiceRequestDetailSerializer(
+            updated_request,
+            context={'request': request},
+        )
+        data = dict(out_serializer.data)
+        data['payment_id'] = payment.id
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class ServiceRequestReviewView(generics.GenericAPIView):
+    queryset = ServiceRequest.objects.select_related(
+        'client__user',
+        'category',
+        'assigned_worker__client_profile__user',
+    )
+    serializer_class = ReviewCreateSerializer
+    permission_classes = [permissions.IsAuthenticated, IsRequestClient]
+    http_method_names = ['post', 'head', 'options']
+
+    def post(self, request, *args, **kwargs):
+        service_request = self.get_object()
+        in_serializer = self.get_serializer(data=request.data)
+        in_serializer.is_valid(raise_exception=True)
+
+        review = services.submit_review(
+            service_request=service_request,
+            rating=in_serializer.validated_data['rating'],
+            comment=in_serializer.validated_data.get('comment', ''),
+        )
+        out_serializer = ReviewSerializer(review)
+        return Response(out_serializer.data, status=status.HTTP_201_CREATED)
